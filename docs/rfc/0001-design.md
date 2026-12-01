@@ -48,7 +48,11 @@ The design below in one list, so issues and PRs can cite "RFC decision N".
 8. **No TLS interception in M0 to M4.** The git proxy is a plain reverse proxy that injects auth,
    and the egress proxy is a host allowlist over plain CONNECT. No custom CA in the container.
 9. **One GitHub App**, with installation tokens narrowed per job. User auth is supported too, so
-   GitHub activity can be attributed to a user account and the App. Where an App can't be created,
+   GitHub activity can be attributed to a user account and the App: each role's identity is
+   `installation` (the default) or `user:<login>`, a person who linked their account once with the
+   App's device flow (`valet account link github`). A user token can't be narrowed per job, so
+   policy is the only per-job narrowing for those roles; reviewer roles stay on the installation.
+   Where an App can't be created,
    a **fine-grained personal access token** can stand in (`auth: pat`): Valet's policy, audit and
    token handling are unchanged, but the token is the same for every job and can't be narrowed or
    revoked per job, so the second wall is only as narrow as the token. The App stays the

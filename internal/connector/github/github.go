@@ -35,6 +35,9 @@ const (
 	maxBackoff = 5 * time.Minute
 )
 
+// apiVersion is the REST API version Valet speaks.
+const apiVersion = "2022-11-28"
+
 // SecretGetter reads the App's private key from the secret store.
 type SecretGetter interface {
 	Get(ctx context.Context, name string) (secrets.Secret, error)
@@ -50,7 +53,11 @@ type Connector struct {
 	mu        sync.Mutex
 	owner     string // the installation's account login, lowercased
 	notBefore time.Time
-	failures  map[string]failure // per job
+	failures  map[string]failure     // per job
+	flows     map[string]*deviceFlow // account links in progress (#26)
+	users     map[string]userToken   // linked accounts' current tokens
+
+	userMu sync.Mutex // serializes user token refreshes
 }
 
 type failure struct {
@@ -81,6 +88,8 @@ func New(cfg Config, s SecretGetter) (*Connector, error) {
 		},
 		now:      time.Now,
 		failures: map[string]failure{},
+		flows:    map[string]*deviceFlow{},
+		users:    map[string]userToken{},
 	}, nil
 }
 
@@ -106,9 +115,12 @@ func (c *Connector) Mint(ctx context.Context, job jobs.Job) (connector.Credentia
 	}
 	var cred connector.Credential
 	var err error
-	if c.cfg.Auth == AuthPAT {
+	switch login := c.userIdentity(job.Role); {
+	case c.cfg.Auth == AuthPAT:
 		cred, err = c.personalToken(ctx, repos)
-	} else {
+	case login != "":
+		cred, err = c.mintUser(ctx, login, repos)
+	default:
 		cred, err = c.mint(ctx, repos, perms)
 	}
 	c.recordResult(job.ID, err)
@@ -180,17 +192,9 @@ func (c *Connector) recordResult(jobID string, err error) {
 }
 
 func (c *Connector) mint(ctx context.Context, repos []string, perms map[string]string) (connector.Credential, error) {
-	keySecret, err := c.secrets.Get(ctx, c.cfg.PrivateKeySecret)
+	jwt, err := c.jwt(ctx)
 	if err != nil {
-		return connector.Credential{}, fmt.Errorf("github: App key %q: %w", c.cfg.PrivateKeySecret, err)
-	}
-	key, err := parseKey(keySecret.Reveal())
-	if err != nil {
-		return connector.Credential{}, fmt.Errorf("github: App key %q: %w", c.cfg.PrivateKeySecret, err)
-	}
-	jwt, err := appJWT(key, c.cfg.AppID, c.now())
-	if err != nil {
-		return connector.Credential{}, fmt.Errorf("github: signing the App JWT: %w", err)
+		return connector.Credential{}, err
 	}
 
 	owner, err := c.installationOwner(ctx, jwt)
@@ -274,6 +278,23 @@ func checkGrant(got, want map[string]string, selection string, gotRepos []struct
 	return nil
 }
 
+// jwt signs a short-lived App JWT with the App's key from Hekate.
+func (c *Connector) jwt(ctx context.Context) (string, error) {
+	keySecret, err := c.secrets.Get(ctx, c.cfg.PrivateKeySecret)
+	if err != nil {
+		return "", fmt.Errorf("github: App key %q: %w", c.cfg.PrivateKeySecret, err)
+	}
+	key, err := parseKey(keySecret.Reveal())
+	if err != nil {
+		return "", fmt.Errorf("github: App key %q: %w", c.cfg.PrivateKeySecret, err)
+	}
+	jwt, err := appJWT(key, c.cfg.AppID, c.now())
+	if err != nil {
+		return "", fmt.Errorf("github: signing the App JWT: %w", err)
+	}
+	return jwt, nil
+}
+
 // installationOwner returns (and caches) the account the installation
 // belongs to.
 func (c *Connector) installationOwner(ctx context.Context, jwt string) (string, error) {
@@ -305,9 +326,10 @@ func (c *Connector) installationOwner(ctx context.Context, jwt string) (string, 
 // Revoke implements connector.Revoker: the token stops working before it
 // expires. An already expired or revoked token counts as revoked.
 func (c *Connector) Revoke(ctx context.Context, cred connector.Credential) error {
-	if _, ok := cred.Data.(personalToken); ok {
-		// The operator's own token outlives any job; Valet just stops
-		// using it for this one.
+	switch cred.Data.(type) {
+	case personalToken, userCred:
+		// A PAT or a linked account's token outlives any job (other jobs
+		// share it); Valet just stops using it for this one.
 		return nil
 	}
 	err := c.call(ctx, http.MethodDelete, "/installation/token", "Bearer "+string(cred.Secret.Reveal()), nil, http.StatusNoContent, nil)
@@ -366,7 +388,7 @@ func (c *Connector) send(ctx context.Context, method, path, auth, accept string,
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", accept)
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 	req.Header.Set("User-Agent", "valet")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

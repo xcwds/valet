@@ -62,6 +62,13 @@ type FakeGitHub struct {
 	prs     map[int]bool     // number → exists as a PR (else an issue)
 	pulls   []map[string]any // pull requests opened with POST /pulls
 
+	// A person who can link their account (EnableUser), and whether they
+	// have approved the device code yet.
+	user         *Grant
+	userLogin    string
+	userApproved bool
+	userRevoked  []string
+
 	gitRoot string // bare repositories, gitRoot/owner/name.git
 	git     *cgi.Handler
 }
@@ -174,6 +181,10 @@ func (f *FakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveGit(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/login/") {
+		f.serveOAuth(w, r)
+		return
+	}
 	var body map[string]any
 	if b, _ := io.ReadAll(r.Body); len(b) > 0 {
 		_ = json.Unmarshal(b, &body)
@@ -228,6 +239,24 @@ func (f *FakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			"token": g.Token, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 			"permissions": g.Permissions, "repository_selection": "selected", "repositories": repos,
 		})
+		return
+	case r.Method == "GET" && r.URL.Path == "/user":
+		if g, ok := f.grants[tok]; !ok || f.user == nil || g.Token != f.user.Token {
+			reply(401, map[string]string{"message": "Bad credentials"})
+			return
+		}
+		reply(200, map[string]string{"login": f.userLogin})
+		return
+	case r.Method == "DELETE" && r.URL.Path == "/applications/"+clientID+"/grant":
+		if u, p, _ := r.BasicAuth(); u != clientID || p != clientSecret {
+			reply(401, map[string]string{"message": "Bad credentials"})
+			return
+		}
+		t, _ := body["access_token"].(string)
+		f.userRevoked = append(f.userRevoked, t)
+		delete(f.grants, t)
+		w.WriteHeader(204)
+		f.calls = append(f.calls, call)
 		return
 	case r.Method == "DELETE" && r.URL.Path == "/installation/token":
 		f.revoked = append(f.revoked, tok)
@@ -395,6 +424,74 @@ func (f *FakeGitHub) GitCalls() []Call {
 		}
 	}
 	return out
+}
+
+// The OAuth App credentials of the fake App, for acting as a user. Built
+// at run time from obviously fake parts.
+var (
+	clientID     = "Iv1." + strings.Repeat("e2e", 4)
+	clientSecret = strings.Repeat("fake", 10)
+)
+
+// EnableUser lets login link their account; once they approve (ApproveUser),
+// their user-to-server token reaches repos with perms (GitHub gives a user
+// token the intersection of the App's and the user's access).
+func (f *FakeGitHub) EnableUser(login string, perms map[string]string, repos ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userLogin = login
+	f.user = &Grant{Token: "ghu_e2e" + strings.Repeat("u", 8), Repos: repos, Permissions: perms}
+}
+
+// ApproveUser is the person entering the code on GitHub.
+func (f *FakeGitHub) ApproveUser() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.userApproved = true
+}
+
+// UserToken is the token the linked user's actions should carry.
+func (f *FakeGitHub) UserToken() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.user.Token
+}
+
+// UserRevoked lists the user tokens whose grant Valet revoked.
+func (f *FakeGitHub) UserRevoked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.userRevoked)
+}
+
+// serveOAuth is the device flow on GitHub's web host: form posts, JSON answers.
+func (f *FakeGitHub) serveOAuth(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, Call{Method: r.Method, Path: r.URL.Path})
+	w.Header().Set("Content-Type", "application/json")
+	answer := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	if r.Form.Get("client_id") != clientID || f.user == nil {
+		answer(map[string]string{"error": "unauthorized_client"})
+		return
+	}
+	switch {
+	case r.URL.Path == "/login/device/code":
+		answer(map[string]any{
+			"device_code": "e2e-device", "user_code": "WXYZ-0000",
+			"verification_uri": "https://github.com/login/device", "expires_in": 900, "interval": 5,
+		})
+	case r.URL.Path == "/login/oauth/access_token" && r.Form.Get("device_code") == "e2e-device":
+		if !f.userApproved {
+			answer(map[string]string{"error": "authorization_pending"})
+			return
+		}
+		f.grants[f.user.Token] = *f.user
+		answer(map[string]any{"access_token": f.user.Token, "token_type": "bearer"}) // a non-expiring user token
+	default:
+		answer(map[string]string{"error": "unsupported_grant_type"})
+	}
 }
 
 // AddPAT registers a personal access token that reaches repos with perms,

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/xcwds/valet/internal/audit"
+	"github.com/xcwds/valet/internal/connector"
 	"github.com/xcwds/valet/internal/jobs"
 	"github.com/xcwds/valet/internal/operator"
 	"github.com/xcwds/valet/internal/secrets"
@@ -32,6 +33,10 @@ type Deps struct {
 	Secrets  *secrets.Store
 	AuditDB  *sql.DB // read-only, for listing events
 	Log      *slog.Logger
+	// Accounts are the connectors that link upstream user accounts, by name.
+	Accounts map[string]connector.AccountLinker
+	// Audit records account changes.
+	Audit *audit.Log
 }
 
 const maxJSONBody = 64 << 10
@@ -50,6 +55,10 @@ func Handler(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/secrets", d.listSecrets)
 	mux.HandleFunc("DELETE /api/secrets/{name...}", d.deleteSecret)
 	mux.HandleFunc("GET /api/audit", d.listAudit)
+	mux.HandleFunc("POST /api/accounts/{connector}/link", d.startLink)
+	mux.HandleFunc("POST /api/accounts/{connector}/link/{id}", d.pollLink)
+	mux.HandleFunc("GET /api/accounts", d.listAccounts)
+	mux.HandleFunc("DELETE /api/accounts/{connector}/{account}", d.unlinkAccount)
 	return d.requireAdmin(mux)
 }
 

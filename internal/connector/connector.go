@@ -11,6 +11,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -117,6 +118,49 @@ type GitRemote interface {
 	GitURL(repo string) (*url.URL, error)
 	// GitAuth sets the upstream credential on an outgoing request.
 	GitAuth(r *http.Request, cred Credential)
+}
+
+// Errors an AccountLinker returns that core code acts on.
+var (
+	// ErrUnknownLink: no link in progress by that ID (finished, failed or expired).
+	ErrUnknownLink = errors.New("no such link in progress")
+	// ErrNotLinked: Unlink of an account that isn't linked.
+	ErrNotLinked = errors.New("account not linked")
+	// ErrRevokeFailed: Unlink forgot the account but couldn't revoke it upstream.
+	ErrRevokeFailed = errors.New("forgot the account, but revoking it upstream failed")
+)
+
+// AccountLinker is implemented by connectors that can act as a person's
+// own account on the upstream, linked once by the operator with an OAuth
+// device flow (#26). Core code drives it without knowing the upstream.
+type AccountLinker interface {
+	// StartLink begins a device flow: the person opens VerificationURI
+	// and enters UserCode.
+	StartLink(ctx context.Context) (LinkPrompt, error)
+	// PollLink checks a started flow once. Done with Account set means
+	// linked; an error means it failed for good (denied, expired).
+	PollLink(ctx context.Context, id string) (LinkStatus, error)
+	// LinkedAccounts lists the linked accounts.
+	LinkedAccounts(ctx context.Context) ([]string, error)
+	// Unlink forgets an account and revokes its authorization upstream.
+	Unlink(ctx context.Context, account string) error
+}
+
+// LinkPrompt is what to show the person linking their account.
+type LinkPrompt struct {
+	ID              string    `json:"id"` // Valet's handle for the flow, never the upstream's device code
+	UserCode        string    `json:"user_code"`
+	VerificationURI string    `json:"verification_uri"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	Interval        int       `json:"interval"` // seconds between polls
+}
+
+// LinkStatus is a poll's answer.
+type LinkStatus struct {
+	Done    bool   `json:"done"`
+	Account string `json:"account,omitempty"`
+	// Wait is how long to wait before the next poll (seconds).
+	Wait int `json:"wait,omitempty"`
 }
 
 // Revoker is implemented by connectors whose credentials can be revoked
