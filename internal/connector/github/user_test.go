@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +79,8 @@ type oauthFake struct {
 	refreshes  int
 	clientUsed []string // client_secret values seen
 	calls      []string
+	whoAmIDown bool // GET /user fails
+	grantGone  bool // the grant endpoint answers 404
 }
 
 const testClientID = "Iv1.test"
@@ -142,6 +145,10 @@ func (f *oauthFake) serve(w http.ResponseWriter, r *http.Request) {
 		f.refreshes++
 		f.issue(w)
 	case r.URL.Path == "/user":
+		if f.whoAmIDown {
+			http.Error(w, `{"message":"Server Error"}`, http.StatusInternalServerError)
+			return
+		}
 		if !f.access[bearer] {
 			http.Error(w, `{"message":"Bad credentials"}`, http.StatusUnauthorized)
 			return
@@ -162,6 +169,14 @@ func (f *oauthFake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "DELETE" && r.URL.Path == "/applications/"+testClientID+"/grant":
 		if u, p, _ := r.BasicAuth(); u != testClientID || p != "client-s3cret" {
 			http.Error(w, "", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "", http.StatusUnsupportedMediaType)
+			return
+		}
+		if f.grantGone {
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 			return
 		}
 		var body map[string]string
@@ -408,5 +423,41 @@ func TestUserIdentityConfig(t *testing.T) {
 	c, err := New(cfg, nil)
 	if err != nil || c.cfg.Identities["implementer"] != "user:octocat" {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// A token GitHub issued but Valet couldn't identify is revoked, not left live.
+func TestLinkRevokesAnUnidentifiedGrant(t *testing.T) {
+	f := newOAuthFake(t)
+	st := &memStore{m: map[string][]byte{}}
+	c := userConn(t, f, st)
+	p, _ := c.StartLink(ctx)
+	f.approved, f.whoAmIDown = true, true
+	if _, err := c.PollLink(ctx, p.ID); err == nil {
+		t.Fatal("linked without knowing who")
+	}
+	if len(f.revoked) != 1 || f.revoked[0] != "ghu_test1" {
+		t.Errorf("revoked = %v", f.revoked)
+	}
+	if _, ok := st.m["github/user/octocat"]; ok {
+		t.Error("stored an unidentified account")
+	}
+}
+
+// A 404 from the grant endpoint isn't reported as revoked.
+func TestUnlinkDoesNotClaimAMissedRevoke(t *testing.T) {
+	f := newOAuthFake(t)
+	st := &memStore{m: map[string][]byte{}}
+	c := userConn(t, f, st)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	link(t, c, f, &now)
+	f.grantGone = true
+	err := c.Unlink(ctx, "octocat")
+	if !errors.Is(err, connector.ErrRevokeFailed) {
+		t.Errorf("Unlink = %v, want ErrRevokeFailed", err)
+	}
+	if _, ok := st.m["github/user/octocat"]; ok {
+		t.Error("the account wasn't forgotten")
 	}
 }

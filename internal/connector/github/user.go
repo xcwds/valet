@@ -175,6 +175,10 @@ func (c *Connector) PollLink(ctx context.Context, id string) (connector.LinkStat
 
 	login, err := c.whoAmI(ctx, resp.AccessToken)
 	if err != nil {
+		// Nothing is stored: don't leave the new grant live upstream.
+		if rerr := c.revokeGrant(context.WithoutCancel(ctx), resp.AccessToken); rerr != nil {
+			err = fmt.Errorf("%w; revoking the new grant also failed (%w): revoke the App under your GitHub settings", err, rerr)
+		}
 		return connector.LinkStatus{}, err
 	}
 	c.userMu.Lock() // not mid-refresh or mid-unlink of the same account
@@ -393,6 +397,7 @@ func (c *Connector) revokeGrant(ctx context.Context, access string) error {
 		return err
 	}
 	req.SetBasicAuth(c.cfg.ClientID, client)
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 	resp, err := c.http.Do(req)
@@ -401,7 +406,9 @@ func (c *Connector) revokeGrant(ctx context.Context, access string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+	// Only 204 means revoked: a 404 could as well be a wrong client_id, and
+	// claiming a revocation that didn't happen is worse than a warning.
+	if resp.StatusCode != http.StatusNoContent {
 		return apiError(resp.StatusCode, data)
 	}
 	return nil
