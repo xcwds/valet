@@ -258,6 +258,10 @@ func (f *FakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodGet && rest == "" {
+		reply(200, map[string]any{"full_name": repo})
+		return
+	}
 	if r.Method == http.MethodPost && rest == "/pulls" {
 		f.pulls = append(f.pulls, body)
 		n := 100 + len(f.pulls)
@@ -391,4 +395,12 @@ func (f *FakeGitHub) GitCalls() []Call {
 		}
 	}
 	return out
+}
+
+// AddPAT registers a personal access token that reaches repos with perms,
+// as a fine-grained PAT would.
+func (f *FakeGitHub) AddPAT(token string, perms map[string]string, repos ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.grants[token] = Grant{Token: token, Repos: repos, Permissions: perms}
 }

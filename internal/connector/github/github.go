@@ -62,6 +62,10 @@ type failure struct {
 // installation is what a minted credential's Data holds.
 type installation struct{ ID int64 }
 
+// personalToken marks a credential that is the operator's PAT: never
+// revoked by Valet, which can't and mustn't.
+type personalToken struct{}
+
 // New returns a GitHub connector. cfg is validated (and defaulted) here.
 func New(cfg Config, s SecretGetter) (*Connector, error) {
 	if err := cfg.validate(); err != nil {
@@ -84,7 +88,8 @@ func New(cfg Config, s SecretGetter) (*Connector, error) {
 func (*Connector) Name() string { return Name }
 
 // Mint implements connector.Connector: an installation token for exactly the
-// job's repositories, with the job's role's permissions.
+// job's repositories, with the job's role's permissions; or, with auth: pat,
+// the operator's fine-grained token after checking it reaches them.
 func (c *Connector) Mint(ctx context.Context, job jobs.Job) (connector.Credential, error) {
 	perms, ok := c.cfg.Permissions[job.Role]
 	if !ok {
@@ -99,9 +104,44 @@ func (c *Connector) Mint(ctx context.Context, job jobs.Job) (connector.Credentia
 	if err := c.checkBackoff(job.ID); err != nil {
 		return connector.Credential{}, err
 	}
-	cred, err := c.mint(ctx, repos, perms)
+	var cred connector.Credential
+	var err error
+	if c.cfg.Auth == AuthPAT {
+		cred, err = c.personalToken(ctx, repos)
+	} else {
+		cred, err = c.mint(ctx, repos, perms)
+	}
 	c.recordResult(job.ID, err)
 	return cred, err
+}
+
+// personalToken returns the operator's fine-grained PAT for a job, after
+// checking every job repository belongs to the configured owner and is one
+// the token can see. It is the same token for every job: GitHub can't
+// narrow it per job, so Valet's policy is what keeps each job to its
+// repositories and role.
+func (c *Connector) personalToken(ctx context.Context, repos []string) (connector.Credential, error) {
+	for _, r := range repos {
+		if o, _, _ := strings.Cut(r, "/"); !strings.EqualFold(o, c.cfg.Owner) {
+			return connector.Credential{}, fmt.Errorf("github: %s is not in the configured owner's account (%s)", r, c.cfg.Owner)
+		}
+	}
+	sec, err := c.secrets.Get(ctx, c.cfg.TokenSecret)
+	if err != nil {
+		return connector.Credential{}, fmt.Errorf("github: token %q: %w", c.cfg.TokenSecret, err)
+	}
+	tok := string(sec.Reveal())
+	if !strings.HasPrefix(tok, "github_pat_") {
+		// Classic PATs (ghp_), OAuth and other tokens reach every
+		// repository the user can, often as admin: refused.
+		return connector.Credential{}, fmt.Errorf("github: token %q is not a fine-grained personal access token (github_pat_…); classic tokens are refused", c.cfg.TokenSecret)
+	}
+	for _, r := range repos {
+		if err := c.call(ctx, http.MethodGet, "/repos/"+r, "Bearer "+tok, nil, http.StatusOK, nil); err != nil {
+			return connector.Credential{}, fmt.Errorf("github: the token can't reach %s: %w", r, err)
+		}
+	}
+	return connector.Credential{Secret: secrets.NewSecret([]byte(tok)), Data: personalToken{}}, nil
 }
 
 func (c *Connector) checkBackoff(jobID string) error {
@@ -265,6 +305,11 @@ func (c *Connector) installationOwner(ctx context.Context, jwt string) (string, 
 // Revoke implements connector.Revoker: the token stops working before it
 // expires. An already expired or revoked token counts as revoked.
 func (c *Connector) Revoke(ctx context.Context, cred connector.Credential) error {
+	if _, ok := cred.Data.(personalToken); ok {
+		// The operator's own token outlives any job; Valet just stops
+		// using it for this one.
+		return nil
+	}
 	err := c.call(ctx, http.MethodDelete, "/installation/token", "Bearer "+string(cred.Secret.Reveal()), nil, http.StatusNoContent, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {

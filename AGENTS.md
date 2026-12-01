@@ -85,8 +85,10 @@ this page and a repo file disagree, the repo file wins. Fix this page when you n
   `Execute`), file paths are escaped per segment with `.`/`..` refused. Schemas must be trees:
   build each from a constructor, never share one `*jsonschema.Schema`. It is also a
   `connector.GitRemote` (`git.go`): repos lowercased, `git_url` (default https://github.com) plus
-  `/{owner}/{name}.git`, token as the `x-access-token` password. Operator setup:
-  `docs/github-app.md`.
+  `/{owner}/{name}.git`, token as the `x-access-token` password. `auth: pat` swaps the App for one
+  fine-grained PAT (`github_pat_` only, repos checked against `owner` and the token's reach,
+  never revoked by Valet); same token for every job, so the second wall is only as narrow as the
+  PAT. Operator setup: `docs/github-app.md`.
 - `internal/pipeline`: the one path every agent request takes: resolve and validate → policy →
   audit the decision → mint (cached) → execute → audit the result. `Authorize` is the first half,
   for interfaces that stream (git): it returns `*Allowed`, whose `Credential` mints and `Done`

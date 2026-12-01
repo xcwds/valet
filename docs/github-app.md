@@ -76,3 +76,50 @@ check them with [github-rulesets.md](github-rulesets.md), and keep the App off e
   refused.
 - Failed mints back off per job (1 s doubling to 5 min), and a rate-limit answer from GitHub pauses
   every mint until GitHub says to retry, so an agent can't burn the App's quota through Valet.
+
+## Without an App: a fine-grained personal access token
+
+If you can't create a GitHub App, Valet can use a **fine-grained personal access token** instead.
+Everything Valet does on its side is unchanged: the token never leaves Valet, every action is
+checked against policy and audited, and agents still hold only their session token. What you give
+up is GitHub's half of the defense (RFC decision 4):
+
+| With the App                                                     | With a PAT                                                                                                       |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| A token per job, for that job's repositories and role only        | **One token for every job**: each job can reach every repository and permission the PAT has, if policy allows    |
+| Revoked on GitHub when the job ends; expires within the hour      | **Not revoked by Valet** (it can't be); it lives until you revoke it or it expires                               |
+| Acts as the App, a bot: its approval never satisfies a code owner review | **Acts as the account that owns it**: if that's you, a review it submits *is* your review (see below)     |
+| Never on a bypass list                                             | Bypasses whatever rulesets the account can bypass                                                                 |
+
+So with a PAT, **Valet's policy is the only wall** between an agent and anything the token can do.
+To keep that acceptable:
+
+- **Use a separate machine account** for the token, not your own. Give it write access to the
+  agents' repositories only, keep it **out of `CODEOWNERS`** and off every ruleset bypass list,
+  and never make it an admin. Then GitHub still refuses what a policy bug would let through: its
+  approvals aren't a code owner's, and it can't push to protected branches.
+- **Fine-grained only.** Create it under **Settings → Developer settings → Personal access tokens
+  → Fine-grained tokens**, limited to **only the repositories agents work in**, with
+  **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** (for triage
+  jobs) and **Metadata: read**. Nothing else; never Administration. Valet refuses classic tokens
+  (`ghp_…`), which reach every repository the account can, often as admin.
+- **Set an expiry** and rotate it: `valet secrets set github/pat` with the new one. Jobs that
+  already have the old one keep it until they end.
+
+Store it and configure the connector:
+
+```sh
+valet secrets set github/pat < token.txt   # or paste it, then Ctrl-D
+```
+
+```yaml
+github:
+  auth: pat
+  token_secret: github/pat
+  owner: your-account          # jobs may only name repositories under this account
+  # permissions:               # still decides which roles get GitHub at all
+```
+
+When a job first needs GitHub, Valet checks every repository the job names is under `owner` and
+reachable with the token, and refuses the job's GitHub actions otherwise. `deploy/github/check.sh`
+still checks the rulesets; run it knowing the PAT's account is what must not be on a bypass list.

@@ -43,18 +43,32 @@ type Valet struct {
 // and alerts going to an ntfy sink. It stops when the test ends.
 func Start(t *testing.T) *Valet {
 	t.Helper()
+	return startWith(t, NewFakeGitHub(t), "")
+}
+
+// StartPAT is Start with the GitHub connector in auth: pat mode, using pat
+// (register it with the fake first: v.GitHub.AddPAT).
+func StartPAT(t *testing.T, gh *FakeGitHub, pat string) *Valet {
+	t.Helper()
+	return startWith(t, gh, pat)
+}
+
+func startWith(t *testing.T, gh *FakeGitHub, pat string) *Valet {
+	t.Helper()
 	dir := t.TempDir()
 	key, err := secrets.NewMasterKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	gh := NewFakeGitHub(t)
 	ntfy := NewNtfySink(t)
 	v := &Valet{DataDir: filepath.Join(dir, "data"), GitHub: gh, Ntfy: ntfy, logs: &syncBuffer{}}
 
+	auth := fmt.Sprintf("app_id: %q\n  installation_id: %d\n  private_key_secret: github/app-key", appID, installationID)
+	if pat != "" {
+		auth = "auth: pat\n  token_secret: github/pat\n  owner: " + accountLogin
+	}
 	connectors := write(t, dir, "connectors.yaml", fmt.Sprintf(
-		"github:\n  app_id: %q\n  installation_id: %d\n  private_key_secret: github/app-key\n  api_url: %s\n  git_url: %s\n",
-		appID, installationID, gh.URL(), gh.URL()))
+		"github:\n  %s\n  api_url: %s\n  git_url: %s\n", auth, gh.URL(), gh.URL()))
 	config := write(t, dir, "valet.yaml", fmt.Sprintf(`data_dir: %s
 listen: {admin: '127.0.0.1:0', agent: '127.0.0.1:0', egress: '127.0.0.1:0'}
 connectors: %s
@@ -98,7 +112,11 @@ alerts:
 		time.Sleep(10 * time.Millisecond)
 	}
 	v.env = map[string]string{"VALET_DATA_DIR": v.DataDir, "VALET_ADMIN_URL": v.Admin}
-	v.MustCLI(t, string(gh.PrivateKeyPEM()), "secrets", "set", "github/app-key")
+	if pat != "" {
+		v.MustCLI(t, pat, "secrets", "set", "github/pat")
+	} else {
+		v.MustCLI(t, string(gh.PrivateKeyPEM()), "secrets", "set", "github/app-key")
+	}
 	return v
 }
 
