@@ -30,7 +30,7 @@ type fixture struct {
 	logs  *bytes.Buffer
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, opts ...func(*Deps)) *fixture {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "data")
 	db, err := store.Open(ctx, dir)
@@ -53,7 +53,11 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
-	srv := httptest.NewServer(Handler(Deps{Jobs: jobs.NewService(db, alog), Operator: ops, Secrets: sec, AuditDB: db.Read(), Log: log}))
+	d := Deps{Jobs: jobs.NewService(db, alog), Operator: ops, Secrets: sec, AuditDB: db.Read(), Log: log, Audit: alog}
+	for _, o := range opts {
+		o(&d)
+	}
+	srv := httptest.NewServer(Handler(d))
 	t.Cleanup(srv.Close)
 	return &fixture{srv: srv, token: strings.TrimSpace(string(b)), db: db, logs: logs}
 }

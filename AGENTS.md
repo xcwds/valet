@@ -88,7 +88,11 @@ this page and a repo file disagree, the repo file wins. Fix this page when you n
   `/{owner}/{name}.git`, token as the `x-access-token` password. `auth: pat` swaps the App for one
   fine-grained PAT (`github_pat_` only, repos checked against `owner` and the token's reach,
   never revoked by Valet); same token for every job, so the second wall is only as narrow as the
-  PAT. Operator setup: `docs/github-app.md`.
+  PAT. `identities: {role: user:<login>}` makes a role act as a person via the App (`user.go`):
+  a user-to-server token from the device flow, linked with `valet account link github`
+  (core's generic `connector.AccountLinker`, admin API `/api/accounts`). Only the refresh token
+  is stored, in Hekate under `github/user/<login>`; refreshed and rotated by Valet, never
+  revoked when a job ends, revoked upstream on unlink. Operator setup: `docs/github-app.md`.
 - `internal/pipeline`: the one path every agent request takes: resolve and validate → policy →
   audit the decision → mint (cached) → execute → audit the result. `Authorize` is the first half,
   for interfaces that stream (git): it returns `*Allowed`, whose `Credential` mints and `Done`

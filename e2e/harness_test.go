@@ -43,17 +43,32 @@ type Valet struct {
 // and alerts going to an ntfy sink. It stops when the test ends.
 func Start(t *testing.T) *Valet {
 	t.Helper()
-	return startWith(t, NewFakeGitHub(t), "")
+	return startWith(t, NewFakeGitHub(t), options{})
+}
+
+// options vary how the GitHub connector is configured.
+type options struct {
+	pat string // auth: pat with this token
+	// implementerAs makes the implementer role act as this GitHub user
+	// (identities: {implementer: user:LOGIN}); link it before use.
+	implementerAs string
 }
 
 // StartPAT is Start with the GitHub connector in auth: pat mode, using pat
 // (register it with the fake first: v.GitHub.AddPAT).
 func StartPAT(t *testing.T, gh *FakeGitHub, pat string) *Valet {
 	t.Helper()
-	return startWith(t, gh, pat)
+	return startWith(t, gh, options{pat: pat})
 }
 
-func startWith(t *testing.T, gh *FakeGitHub, pat string) *Valet {
+// StartAsUser is Start with the implementer acting as login, a GitHub user
+// the operator links (v.LinkUser) before running jobs.
+func StartAsUser(t *testing.T, gh *FakeGitHub, login string) *Valet {
+	t.Helper()
+	return startWith(t, gh, options{implementerAs: login})
+}
+
+func startWith(t *testing.T, gh *FakeGitHub, o options) *Valet {
 	t.Helper()
 	dir := t.TempDir()
 	key, err := secrets.NewMasterKey()
@@ -64,8 +79,11 @@ func startWith(t *testing.T, gh *FakeGitHub, pat string) *Valet {
 	v := &Valet{DataDir: filepath.Join(dir, "data"), GitHub: gh, Ntfy: ntfy, logs: &syncBuffer{}}
 
 	auth := fmt.Sprintf("app_id: %q\n  installation_id: %d\n  private_key_secret: github/app-key", appID, installationID)
-	if pat != "" {
+	if o.pat != "" {
 		auth = "auth: pat\n  token_secret: github/pat\n  owner: " + accountLogin
+	}
+	if o.implementerAs != "" {
+		auth += fmt.Sprintf("\n  client_id: %s\n  client_secret_secret: github/client-secret\n  identities: {implementer: 'user:%s'}", clientID, o.implementerAs)
 	}
 	connectors := write(t, dir, "connectors.yaml", fmt.Sprintf(
 		"github:\n  %s\n  api_url: %s\n  git_url: %s\n", auth, gh.URL(), gh.URL()))
@@ -112,10 +130,13 @@ alerts:
 		time.Sleep(10 * time.Millisecond)
 	}
 	v.env = map[string]string{"VALET_DATA_DIR": v.DataDir, "VALET_ADMIN_URL": v.Admin}
-	if pat != "" {
-		v.MustCLI(t, pat, "secrets", "set", "github/pat")
+	if o.pat != "" {
+		v.MustCLI(t, o.pat, "secrets", "set", "github/pat")
 	} else {
 		v.MustCLI(t, string(gh.PrivateKeyPEM()), "secrets", "set", "github/app-key")
+	}
+	if o.implementerAs != "" {
+		v.MustCLI(t, clientSecret, "secrets", "set", "github/client-secret")
 	}
 	return v
 }

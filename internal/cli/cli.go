@@ -67,6 +67,8 @@ func Run(ctx context.Context, args []string, sys IO) int {
 		return policyCmd(ctx, rest, sys)
 	case "session":
 		return sessionCmd(ctx, rest, sys)
+	case "account":
+		return accountCmd(ctx, rest, sys)
 	case "approve", "reject", "approvals":
 		return notYet(cmd, sys)
 	case "help", "-h", "-help", "--help":
@@ -146,6 +148,7 @@ Commands:
   session   In a container: exchange the enrollment code for the job's session
   secrets   Manage the secret store (init-key, set, list, delete)
   audit     Read and verify the audit log (tail, verify)
+  account   Link a person's upstream account for roles that act as them
   admin     Recover operator access (reset-token)
   policy    Try a policy decision offline (check)
   daemon    Run the broker daemon (same as running the binary as valetd)

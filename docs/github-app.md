@@ -77,6 +77,71 @@ check them with [github-rulesets.md](github-rulesets.md), and keep the App off e
 - Failed mints back off per job (1 s doubling to 5 min), and a rate-limit answer from GitHub pauses
   every mint until GitHub says to retry, so an agent can't burn the App's quota through Valet.
 
+## Acting as a person: user identities
+
+By default every job acts as the App, so GitHub shows its pull requests and comments as made by
+`your-app[bot]`. A role can instead act as **a person, via the App**: GitHub then shows the
+activity as that user's, with the App's badge, so it's attributed to both. Valet does this with the
+App's **user-to-server tokens**, which the person grants once with GitHub's device flow.
+
+### Set it up
+
+1. In the App's settings, tick **Enable Device Flow**, and note the **Client ID**. Under
+   **Client secrets**, generate one. Keep **Expire user authorization tokens** on (the default):
+   Valet refreshes the eight-hour tokens itself.
+2. Store the client secret, which Valet needs to refresh and revoke user tokens:
+
+   ```sh
+   valet secrets set github/client-secret < client-secret.txt
+   ```
+
+3. Choose an identity per role in the connector:
+
+   ```yaml
+   github:
+     app_id: "123456"
+     installation_id: 7890123
+     private_key_secret: github/app-key
+     client_id: Iv23liExample
+     client_secret_secret: github/client-secret
+     identities:
+       implementer: user:your-login   # acts as you, via the App
+       # every other role: installation (the App itself)
+   ```
+
+4. Link the account. Run this and follow the prompt, signed in to GitHub as that user:
+
+   ```sh
+   valet account link github
+   # Open https://github.com/login/device and enter the code ABCD-1234 ...
+   # linked github account your-login
+   ```
+
+`valet account list` shows linked accounts. `valet account unlink github your-login` makes Valet
+forget the account and revokes the App's authorization for it on GitHub, so no token from it works
+any more. Linking and unlinking are audited (`account.link`, `account.unlink`). Valet stores only
+the refresh token, encrypted in its secret store, and never shows any token.
+
+A role whose user isn't linked can't act on GitHub: its actions fail, and the audit log says why.
+
+### What you trade
+
+A user token can't be narrowed the way an installation token is. It carries what **both** the App
+and the person may do, on every repository they share, and it's the same token for every job of
+that identity. So for those jobs **Valet's policy is the only per-job narrowing**, and:
+
+- **It acts as the person.** If they're a code owner, an approval it submits *is* their approval,
+  and it can push wherever they can, including past rulesets they may bypass. Keep **reviewer**
+  roles on `installation` (the default), and give user identities to roles that open pull requests
+  for someone else to review, like `implementer`.
+- **It outlives jobs.** Ending a job doesn't revoke it (other jobs share it); only unlinking does.
+  It never leaves Valet, as with every upstream credential.
+- **Rulesets still apply** to what the person can't bypass. Keep the person off bypass lists if you
+  can, and keep the App off them always.
+
+Valet still checks that every repository a job names belongs to the App's installation account and
+is reachable by the person through the App, and refuses the job's GitHub actions otherwise.
+
 ## Without an App: a fine-grained personal access token
 
 If you can't create a GitHub App, Valet can use a **fine-grained personal access token** instead.

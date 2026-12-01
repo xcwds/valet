@@ -222,6 +222,7 @@ func daemonCmd(ctx context.Context, name string, args []string, sys IO) int {
 		Health: st.Ping,
 		Admin: adminapi.Handler(adminapi.Deps{
 			Jobs: jobSvc, Operator: ops, Secrets: secretStore, AuditDB: st.Read(), Log: log,
+			Accounts: linkers(conns), Audit: auditLog,
 		}),
 		// Every request on the agent port carries a session token, except
 		// the enrollment exchange that gets one.
@@ -315,4 +316,15 @@ func agentHandler(jobSvc *jobs.Service, sessions http.Handler) http.Handler {
 	mux.Handle(jobs.EnrollPath, jobSvc.EnrollHandler())
 	mux.Handle("/", jobSvc.RequireSession(sessions))
 	return mux
+}
+
+// linkers are the connectors that link upstream user accounts (#26).
+func linkers(conns []connector.Connector) map[string]connector.AccountLinker {
+	m := map[string]connector.AccountLinker{}
+	for _, c := range conns {
+		if l, ok := c.(connector.AccountLinker); ok {
+			m[c.Name()] = l
+		}
+	}
+	return m
 }

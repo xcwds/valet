@@ -24,6 +24,12 @@ const (
 	AuthPAT = "pat"
 )
 
+// Identities a role can act as.
+const (
+	IdentityInstallation = "installation"
+	userIdentityPrefix   = "user:"
+)
+
 // Config is the github section of the connectors file.
 type Config struct {
 	// Auth is "app" (default) or "pat".
@@ -47,6 +53,16 @@ type Config struct {
 	// GitURL is where repositories are cloned from (git smart HTTP), for
 	// GitHub Enterprise Server or tests. Default https://github.com.
 	GitURL string `yaml:"git_url"`
+	// ClientID is the App's client ID, for linking a person's account with
+	// the OAuth device flow (valet account link github, #26).
+	ClientID string `yaml:"client_id"`
+	// ClientSecretSecret names the secret store entry holding the App's
+	// client secret, which GitHub requires to refresh and revoke user
+	// tokens. Never the secret itself.
+	ClientSecretSecret string `yaml:"client_secret_secret"`
+	// Identities chooses who a role acts as: "installation" (the App, a
+	// bot; the default) or "user:<login>" (a linked account, via the App).
+	Identities map[string]string `yaml:"identities"`
 	// Permissions narrow each role's tokens; roles not listed get no token.
 	// Omitted: the RFC's table (DefaultPermissions).
 	Permissions map[string]map[string]string `yaml:"permissions"`
@@ -100,6 +116,24 @@ func (c *Config) validate() error {
 		}
 	default:
 		errs = append(errs, fmt.Sprintf("auth %q: must be app or pat", c.Auth))
+	}
+	needsUser := false
+	for role, id := range c.Identities {
+		switch {
+		case id == IdentityInstallation:
+		case strings.HasPrefix(id, userIdentityPrefix) && ownerName.MatchString(strings.ToLower(strings.TrimPrefix(id, userIdentityPrefix))):
+			c.Identities[role] = strings.ToLower(id)
+			needsUser = true
+		default:
+			errs = append(errs, fmt.Sprintf("identities.%s: %q must be installation or user:<login>", role, id))
+		}
+	}
+	if needsUser || c.ClientID != "" || c.ClientSecretSecret != "" {
+		if c.Auth != AuthApp {
+			errs = append(errs, "client_id, client_secret_secret and user identities need auth: app (user tokens come from the App)")
+		} else if c.ClientID == "" || c.ClientSecretSecret == "" {
+			errs = append(errs, "acting as a user needs both client_id and client_secret_secret")
+		}
 	}
 	if c.APIURL == "" {
 		c.APIURL = DefaultAPIURL
