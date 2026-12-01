@@ -48,7 +48,11 @@ The design below in one list, so issues and PRs can cite "RFC decision N".
 8. **No TLS interception in M0 to M4.** The git proxy is a plain reverse proxy that injects auth,
    and the egress proxy is a host allowlist over plain CONNECT. No custom CA in the container.
 9. **One GitHub App**, with installation tokens narrowed per job. User auth is supported too, so
-   GitHub activity can be attributed to a user account and the App.
+   GitHub activity can be attributed to a user account and the App. Where an App can't be created,
+   a **fine-grained personal access token** can stand in (`auth: pat`): Valet's policy, audit and
+   token handling are unchanged, but the token is the same for every job and can't be narrowed or
+   revoked per job, so the second wall is only as narrow as the token. The App stays the
+   recommended mode; classic tokens are refused (see [docs/github-app.md](../github-app.md)).
 10. **Containers register at start-up** to establish their identity with the broker. An agent can't
     establish a new identity. The launcher creates the job and hands the container a one-time
     enrollment code; a repeat of the same code within a short window returns the same response, so

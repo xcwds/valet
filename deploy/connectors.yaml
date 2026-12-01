@@ -8,3 +8,11 @@
 #   app_id: "123456"
 #   installation_id: 7890123
 #   private_key_secret: github/app-key
+#
+# No App? A fine-grained personal access token works too, with weaker
+# guarantees (docs/github-app.md, "Without an App"):
+#
+# github:
+#   auth: pat
+#   token_secret: github/pat
+#   owner: your-account

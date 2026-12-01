@@ -13,8 +13,27 @@ const DefaultAPIURL = "https://api.github.com"
 // DefaultGitURL is github.com's git smart-HTTP base.
 const DefaultGitURL = "https://github.com"
 
+// Auth modes.
+const (
+	// AuthApp mints a per-job installation token narrowed to the job's
+	// repositories and role (RFC decision 9). The default, and the
+	// recommended mode.
+	AuthApp = "app"
+	// AuthPAT uses one fine-grained personal access token for every job.
+	// It can't be narrowed or revoked per job (docs/github-app.md).
+	AuthPAT = "pat"
+)
+
 // Config is the github section of the connectors file.
 type Config struct {
+	// Auth is "app" (default) or "pat".
+	Auth string `yaml:"auth"`
+	// TokenSecret names the secret store entry holding a fine-grained
+	// personal access token (auth: pat). Never the token itself.
+	TokenSecret string `yaml:"token_secret"`
+	// Owner is the account whose repositories jobs may name (auth: pat;
+	// with an App it is the installation's account).
+	Owner string `yaml:"owner"`
 	// AppID is the GitHub App's ID (or client ID), the JWT issuer.
 	AppID string `yaml:"app_id"`
 	// InstallationID is the App's installation on the account whose repos
@@ -44,18 +63,43 @@ func DefaultPermissions() map[string]map[string]string {
 	}
 }
 
-var permissionName = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
+var (
+	permissionName = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
+	ownerName      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,38}$`)
+)
 
 func (c *Config) validate() error {
 	var errs []string
-	if c.AppID == "" {
-		errs = append(errs, "app_id is required")
+	if c.Auth == "" {
+		c.Auth = AuthApp
 	}
-	if c.InstallationID <= 0 {
-		errs = append(errs, "installation_id is required")
-	}
-	if c.PrivateKeySecret == "" {
-		errs = append(errs, "private_key_secret is required (the secret store name of the App's key)")
+	switch c.Auth {
+	case AuthApp:
+		if c.AppID == "" {
+			errs = append(errs, "app_id is required")
+		}
+		if c.InstallationID <= 0 {
+			errs = append(errs, "installation_id is required")
+		}
+		if c.PrivateKeySecret == "" {
+			errs = append(errs, "private_key_secret is required (the secret store name of the App's key)")
+		}
+		if c.TokenSecret != "" || c.Owner != "" {
+			errs = append(errs, "token_secret and owner are for auth: pat")
+		}
+	case AuthPAT:
+		if c.TokenSecret == "" {
+			errs = append(errs, "token_secret is required with auth: pat (the secret store name of the token)")
+		}
+		if !ownerName.MatchString(strings.ToLower(c.Owner)) {
+			errs = append(errs, "owner is required with auth: pat (the account whose repositories jobs may use)")
+		}
+		c.Owner = strings.ToLower(c.Owner)
+		if c.AppID != "" || c.InstallationID != 0 || c.PrivateKeySecret != "" {
+			errs = append(errs, "app_id, installation_id and private_key_secret are for auth: app")
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("auth %q: must be app or pat", c.Auth))
 	}
 	if c.APIURL == "" {
 		c.APIURL = DefaultAPIURL
