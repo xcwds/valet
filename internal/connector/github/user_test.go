@@ -80,7 +80,9 @@ type oauthFake struct {
 	clientUsed []string // client_secret values seen
 	calls      []string
 	whoAmIDown bool // GET /user fails
-	grantGone  bool // the grant endpoint answers 404
+	// publicRefresh: GitHub accepts a refresh without the client secret.
+	publicRefresh bool
+	grantGone     bool // the grant endpoint answers 404
 }
 
 const testClientID = "Iv1.test"
@@ -137,7 +139,8 @@ func (f *oauthFake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/login/oauth/access_token" && r.Form.Get("grant_type") == "refresh_token":
 		f.clientUsed = append(f.clientUsed, r.Form.Get("client_secret"))
 		old := r.Form.Get("refresh_token")
-		if !f.refresh[old] || r.Form.Get("client_secret") != "client-s3cret" {
+		secretOK := r.Form.Get("client_secret") == "client-s3cret" || (f.publicRefresh && !r.Form.Has("client_secret"))
+		if !f.refresh[old] || !secretOK {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad_refresh_token"})
 			return
 		}
@@ -337,7 +340,7 @@ func TestMintAsAUser(t *testing.T) {
 	}
 
 	// Outside the installation's account, or where the user can't go.
-	if _, err := c.Mint(ctx, job("job-cccccccc", "implementer", "someone/site")); err == nil || !strings.Contains(err.Error(), "installation's account") {
+	if _, err := c.Mint(ctx, job("job-cccccccc", "implementer", "someone/site")); err == nil || !strings.Contains(err.Error(), "allowed account") {
 		t.Errorf("other owner: %v", err)
 	}
 	if _, err := c.Mint(ctx, job("job-dddddddd", "implementer", "xcwds/private")); err == nil || !strings.Contains(err.Error(), "can't reach") {
@@ -459,5 +462,189 @@ func TestUnlinkDoesNotClaimAMissedRevoke(t *testing.T) {
 	}
 	if _, ok := st.m["github/user/octocat"]; ok {
 		t.Error("the account wasn't forgotten")
+	}
+}
+
+// userModeConn is auth: user: no App ID, installation or key; acting as
+// login, with or without the App's client secret.
+func userModeConn(t *testing.T, f *oauthFake, st *memStore, login string, withSecret bool) *Connector {
+	t.Helper()
+	cfg := Config{Auth: AuthUser, ClientID: testClientID, Owner: "XCWDS", Login: login, APIURL: f.srv.URL, GitURL: f.srv.URL}
+	if withSecret {
+		st.m["github/client-secret"] = []byte("client-s3cret")
+		cfg.ClientSecretSecret = "github/client-secret"
+	}
+	c, err := New(cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func noAppCalls(t *testing.T, f *oauthFake) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.calls {
+		if strings.Contains(c, " /app/") {
+			t.Errorf("auth: user called the App API: %s", c)
+		}
+	}
+}
+
+func TestUserModeNeedsNoAppKey(t *testing.T) {
+	f := newOAuthFake(t)
+	st := &memStore{m: map[string][]byte{}}
+	c := userModeConn(t, f, st, "OctoCat", false)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+
+	if acct := link(t, c, f, &now); acct != "octocat" {
+		t.Fatalf("linked %q", acct)
+	}
+	// Every role with permissions acts as the person.
+	for _, role := range []string{"implementer", "reviewer"} {
+		cred, err := c.Mint(ctx, job("job-"+role[:8], role, "xcwds/site"))
+		if err != nil || string(cred.Secret.Reveal()) != "ghu_test1" {
+			t.Fatalf("%s: %v %v", role, cred, err)
+		}
+	}
+	if _, err := c.Mint(ctx, job("job-cccccccc", "implementer", "someone/site")); err == nil || !strings.Contains(err.Error(), "allowed account (xcwds)") {
+		t.Errorf("other owner: %v", err)
+	}
+	if _, err := c.Mint(ctx, job("job-dddddddd", "implementer", "xcwds/private")); err == nil || !strings.Contains(err.Error(), "can't reach") {
+		t.Errorf("unreachable repo: %v", err)
+	}
+	if _, err := c.Mint(ctx, job("job-eeeeeeee", "nobody", "xcwds/site")); err == nil {
+		t.Error("a role without permissions got a token")
+	}
+	noAppCalls(t, f)
+	if _, ok := st.m["github/app-key"]; ok {
+		t.Error("an App key was stored")
+	}
+}
+
+// Without the client secret, Valet keeps the access token, tries a refresh
+// without the secret, and uses the current token while it lasts.
+func TestUserModeWithoutAClientSecret(t *testing.T) {
+	f := newOAuthFake(t)
+	st := &memStore{m: map[string][]byte{}}
+	c := userModeConn(t, f, st, "octocat", false)
+	start := time.Now()
+	now := start
+	c.now = func() time.Time { return now }
+	link(t, c, f, &now)
+	if stored := string(st.m["github/user/octocat"]); !strings.Contains(stored, "ghu_test1") || !strings.Contains(stored, "ghr_test1") {
+		t.Errorf("stored = %s, want the access token too", stored)
+	}
+
+	// A restart: the stored access token is used without a refresh.
+	c2 := userModeConn(t, f, st, "octocat", false)
+	c2.now = c.now
+	if cred, err := c2.Mint(ctx, job("job-aaaaaaaa", "implementer", "xcwds/site")); err != nil || string(cred.Secret.Reveal()) != "ghu_test1" {
+		t.Fatalf("after a restart: %v %v", cred, err)
+	}
+
+	// Near expiry GitHub refuses the secret-less refresh; the token still works.
+	now = start.Add(8*time.Hour - 2*time.Minute)
+	if cred, err := c2.Mint(ctx, job("job-bbbbbbbb", "implementer", "xcwds/site")); err != nil || string(cred.Secret.Reveal()) != "ghu_test1" {
+		t.Fatalf("near expiry: %v %v", cred, err)
+	}
+	if f.refreshes != 0 || len(f.clientUsed) == 0 || f.clientUsed[0] != "" {
+		t.Errorf("refreshes %d, client secrets sent %q", f.refreshes, f.clientUsed)
+	}
+	// Past expiry, with no refresh: link again.
+	now = start.Add(8*time.Hour + time.Minute)
+	if _, err := c2.Mint(ctx, job("job-cccccccc", "implementer", "xcwds/site")); err == nil || !strings.Contains(err.Error(), "link it again") {
+		t.Errorf("expired: %v", err)
+	}
+	// Where GitHub allows a public refresh, it just works.
+	f.publicRefresh = true
+	if cred, err := c2.Mint(ctx, job("job-dddddddd", "implementer", "xcwds/site")); err != nil || string(cred.Secret.Reveal()) != "ghu_test2" || f.refreshes != 1 {
+		t.Fatalf("public refresh: %v %v", cred, err)
+	}
+	if stored := string(st.m["github/user/octocat"]); !strings.Contains(stored, "ghr_test2") || !strings.Contains(stored, "ghu_test2") {
+		t.Errorf("rotated tokens not stored: %s", stored)
+	}
+
+	// Unlinking forgets it, but can't revoke it upstream, and says so.
+	err := c2.Unlink(ctx, "octocat")
+	if !errors.Is(err, connector.ErrRevokeFailed) || !strings.Contains(err.Error(), "client_secret_secret") {
+		t.Errorf("Unlink = %v", err)
+	}
+	if _, ok := st.m["github/user/octocat"]; ok || len(f.revoked) != 0 {
+		t.Errorf("stored %v, revoked %v", st.m, f.revoked)
+	}
+	noAppCalls(t, f)
+}
+
+func TestUserModeRefusesAnotherAccount(t *testing.T) {
+	for _, withSecret := range []bool{true, false} {
+		f := newOAuthFake(t)
+		st := &memStore{m: map[string][]byte{}}
+		c := userModeConn(t, f, st, "someone-else", withSecret)
+		p, _ := c.StartLink(ctx)
+		f.approved = true // octocat approves
+		_, err := c.PollLink(ctx, p.ID)
+		if err == nil || !strings.Contains(err.Error(), "acts as someone-else") {
+			t.Fatalf("secret %v: %v", withSecret, err)
+		}
+		if _, ok := st.m["github/user/octocat"]; ok {
+			t.Errorf("secret %v: stored the wrong account", withSecret)
+		}
+		// With the secret the stray grant is revoked; without, the error says to.
+		if withSecret && len(f.revoked) != 1 {
+			t.Errorf("revoked = %v", f.revoked)
+		}
+		if !withSecret && !strings.Contains(err.Error(), "GitHub settings") {
+			t.Errorf("no advice: %v", err)
+		}
+	}
+}
+
+func TestUserModeWithAClientSecret(t *testing.T) {
+	f := newOAuthFake(t)
+	st := &memStore{m: map[string][]byte{}}
+	c := userModeConn(t, f, st, "octocat", true)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	link(t, c, f, &now)
+	if stored := string(st.m["github/user/octocat"]); strings.Contains(stored, "ghu_") {
+		t.Errorf("with a client secret only the refresh token is stored: %s", stored)
+	}
+	now = now.Add(8 * time.Hour)
+	if cred, err := c.Mint(ctx, job("job-aaaaaaaa", "implementer", "xcwds/site")); err != nil || string(cred.Secret.Reveal()) != "ghu_test2" {
+		t.Fatalf("refresh: %v %v", cred, err)
+	}
+	if err := c.Unlink(ctx, "octocat"); err != nil || len(f.revoked) != 1 {
+		t.Errorf("unlink: %v, revoked %v", err, f.revoked)
+	}
+	noAppCalls(t, f)
+}
+
+func TestUserModeConfig(t *testing.T) {
+	base := func() Config { return Config{Auth: AuthUser, ClientID: "c", Owner: "xcwds", Login: "octocat"} }
+	bad := map[string]func(*Config){
+		"no client_id":  func(c *Config) { c.ClientID = "" },
+		"no login":      func(c *Config) { c.Login = "" },
+		"bad login":     func(c *Config) { c.Login = "a/b" },
+		"no owner":      func(c *Config) { c.Owner = "" },
+		"app key":       func(c *Config) { c.PrivateKeySecret = "k" },
+		"app id":        func(c *Config) { c.AppID = "1" },
+		"installation":  func(c *Config) { c.InstallationID = 2 },
+		"a PAT":         func(c *Config) { c.TokenSecret = "t" },
+		"identities":    func(c *Config) { c.Identities = map[string]string{"implementer": "installation"} },
+		"login for app": func(c *Config) { *c = Config{AppID: "1", InstallationID: 2, PrivateKeySecret: "k", Login: "x"} },
+	}
+	for name, mutate := range bad {
+		cfg := base()
+		mutate(&cfg)
+		if _, err := New(cfg, nil); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	c, err := New(Config{Auth: AuthUser, ClientID: "c", Owner: "XCWDS", Login: "OctoCat"}, nil)
+	if err != nil || c.cfg.Owner != "xcwds" || c.userIdentity("anything") != "octocat" {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

@@ -92,7 +92,12 @@ this page and a repo file disagree, the repo file wins. Fix this page when you n
   a user-to-server token from the device flow, linked with `valet account link github`
   (core's generic `connector.AccountLinker`, admin API `/api/accounts`). Only the refresh token
   is stored, in Hekate under `github/user/<login>`; refreshed and rotated by Valet, never
-  revoked when a job ends, revoked upstream on unlink. Operator setup: `docs/github-app.md`.
+  revoked when a job ends, revoked upstream on unlink. `auth: user` (#61) is that without the
+  App's key: `client_id`, `owner`, `login`, optional `client_secret_secret`. Every role acts as
+  `login`, the owner check uses `owner` (no `/app/` calls), and linking another account is refused.
+  Without the secret, the access token is stored too: a refresh is tried without the secret, and
+  when it's refused the token is used until it expires. Unlink can't revoke upstream and warns
+  (`ErrRevokeFailed`). Operator setup: `docs/github-app.md`.
 - `internal/pipeline`: the one path every agent request takes: resolve and validate → policy →
   audit the decision → mint (cached) → execute → audit the result. `Authorize` is the first half,
   for interfaces that stream (git): it returns `*Allowed`, whose `Credential` mints and `Done`

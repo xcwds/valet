@@ -142,6 +142,58 @@ that identity. So for those jobs **Valet's policy is the only per-job narrowing*
 Valet still checks that every repository a job names belongs to the App's installation account and
 is reachable by the person through the App, and refuses the job's GitHub actions otherwise.
 
+## A member of an org's App: `auth: user`, no private key
+
+The modes above need the App's **private key**, because Valet mints installation tokens with it. That
+suits one Valet acting as a service account. But when an org has one GitHub App and each member runs
+their own agents through their own Valet, members shouldn't hold the App's key. With `auth: user`,
+Valet needs only the App's **client ID**. It acts as the member, via the App, with the user token
+the member grants through the device flow.
+
+**The org admin, once:**
+1. Creates the App as in steps 1 and 2: the permissions agents need, installed on the org's
+   repositories for agents.
+2. Ticks **Enable Device Flow**.
+3. Shares the **Client ID**, which isn't a secret.
+4. Optionally shares a **client secret** (see below). The private key stays with the admin.
+
+**Each member:**
+
+```yaml
+github:
+  auth: user
+  client_id: Iv23liExample
+  owner: your-org          # jobs may only name repositories under this account
+  login: your-login        # who this Valet acts as; linking anyone else is refused
+  # client_secret_secret: github/client-secret   # optional, see below
+```
+
+```sh
+valet account link github   # open the URL, enter the code, approve as your-login
+```
+
+Every role with `permissions` acts as the member, and Valet's policy still decides each action. A
+user token reaches only repositories where the App is installed **and** the member has access, so
+Valet checks that each job repository is under `owner` and reachable with the member's token.
+
+**With or without the client secret:**
+
+| | With `client_secret_secret` | Without |
+| --- | --- | --- |
+| Stored in Hekate | the refresh token | the access token and the refresh token |
+| After 8 hours | Valet refreshes the token itself | Valet tries a refresh without the secret. If GitHub refuses, it uses the current token until it expires, then asks you to link again |
+| `valet account unlink` | also revokes the grant on GitHub | forgets the account and warns you to revoke the App under **GitHub settings → Applications → Authorized GitHub Apps** |
+
+A client secret can't mint a token by itself; it only refreshes or revokes tokens members have
+already granted. Still, it's one secret shared across the org. An admin who'd rather not share it
+can untick **Expire user authorization tokens** in the App. Then the member's token lasts until it
+is revoked, and no refresh is needed.
+
+Everything in [What you trade](#what-you-trade) applies here, to every role. Valet's policy is the
+only per-job narrowing, and the token can do anything the member can, including approving as them.
+Keep the member out of `CODEOWNERS` for the repositories where their agents work, or keep
+`pr.review.submit` out of your roles' policy.
+
 ## Without an App: a fine-grained personal access token
 
 If you can't create a GitHub App, Valet can use a **fine-grained personal access token** instead.

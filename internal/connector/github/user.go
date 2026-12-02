@@ -57,17 +57,26 @@ type userToken struct {
 type linkedAccount struct {
 	RefreshToken   string    `json:"refresh_token,omitempty"`
 	RefreshExpires time.Time `json:"refresh_expires,omitzero"`
-	// AccessToken is stored only when the App's user tokens don't expire
-	// (then there is no refresh token).
-	AccessToken string `json:"access_token,omitempty"`
+	// AccessToken is stored when Valet can't count on refreshing: the
+	// App's user tokens don't expire (no refresh token), or no client
+	// secret is configured (auth: user without one).
+	AccessToken   string    `json:"access_token,omitempty"`
+	AccessExpires time.Time `json:"access_expires,omitzero"`
 }
+
+// errNoClientSecret: revoking a grant needs the App's client secret.
+var errNoClientSecret = errors.New("no client_secret_secret is configured, so Valet can't revoke it")
 
 // userCred marks a credential that is a linked account's token: shared by
 // that account's jobs, never revoked when one ends.
 type userCred struct{ Login string }
 
-// userIdentity returns the login a role acts as, or "".
+// userIdentity returns the login a role acts as, or "". With auth: user,
+// every role acts as the configured login.
 func (c *Connector) userIdentity(role string) string {
+	if c.cfg.Auth == AuthUser {
+		return c.cfg.Login
+	}
 	login, ok := strings.CutPrefix(c.cfg.Identities[role], userIdentityPrefix)
 	if !ok {
 		return ""
@@ -181,6 +190,15 @@ func (c *Connector) PollLink(ctx context.Context, id string) (connector.LinkStat
 		}
 		return connector.LinkStatus{}, err
 	}
+	// auth: user acts as one person: linking anyone else would only leave
+	// a grant Valet never uses.
+	if c.cfg.Auth == AuthUser && login != c.cfg.Login {
+		err := fmt.Errorf("github: %s approved, but this valetd acts as %s (login in the connector config); sign in to GitHub as %s and link again", login, c.cfg.Login, c.cfg.Login)
+		if rerr := c.revokeGrant(context.WithoutCancel(ctx), resp.AccessToken); rerr != nil {
+			err = fmt.Errorf("%w; revoke the App for %s under GitHub settings → Applications (%w)", err, login, rerr)
+		}
+		return connector.LinkStatus{}, err
+	}
 	c.userMu.Lock() // not mid-refresh or mid-unlink of the same account
 	err = c.saveTokens(ctx, login, resp)
 	c.userMu.Unlock()
@@ -221,7 +239,11 @@ func (c *Connector) Unlink(ctx context.Context, login string) error {
 	if err != nil {
 		return err
 	}
-	access, tokErr := c.userAccess(ctx, login) // to revoke, GitHub wants a live token
+	var access userToken
+	tokErr := errNoClientSecret
+	if c.cfg.ClientSecretSecret != "" {
+		access, tokErr = c.userAccess(ctx, login) // to revoke, GitHub wants a live token
+	}
 	// Under userMu, so a refresh can't store the account again after this.
 	c.userMu.Lock()
 	err = st.Delete(ctx, userSecretPrefix+login)
@@ -235,29 +257,25 @@ func (c *Connector) Unlink(ctx context.Context, login string) error {
 		return err
 	}
 	if tokErr != nil {
-		return fmt.Errorf("github: %s: %w (%w); revoke the App under your GitHub settings", login, connector.ErrRevokeFailed, tokErr)
+		return fmt.Errorf("github: %s: %w (%w); revoke the App under GitHub settings → Applications", login, connector.ErrRevokeFailed, tokErr)
 	}
 	if err := c.revokeGrant(ctx, access.access); err != nil {
-		return fmt.Errorf("github: %s: %w (%w); revoke the App under your GitHub settings", login, connector.ErrRevokeFailed, err)
+		return fmt.Errorf("github: %s: %w (%w); revoke the App under GitHub settings → Applications", login, connector.ErrRevokeFailed, err)
 	}
 	return nil
 }
 
 // mintUser returns a linked account's token for a job: each job repository
-// must be in the installation's account and reachable as the user (the
-// token reaches what both the App and the user can).
+// must be in the allowed account and reachable as the user (the token
+// reaches what both the App and the user can).
 func (c *Connector) mintUser(ctx context.Context, login string, repos []string) (connector.Credential, error) {
-	jwt, err := c.jwt(ctx)
-	if err != nil {
-		return connector.Credential{}, err
-	}
-	owner, err := c.installationOwner(ctx, jwt)
+	owner, err := c.userOwner(ctx)
 	if err != nil {
 		return connector.Credential{}, err
 	}
 	for _, r := range repos {
 		if o, _, _ := strings.Cut(r, "/"); !strings.EqualFold(o, owner) {
-			return connector.Credential{}, fmt.Errorf("github: %s is not in the installation's account (%s)", r, owner)
+			return connector.Credential{}, fmt.Errorf("github: %s is not in the allowed account (%s)", r, owner)
 		}
 	}
 	tok, err := c.userAccess(ctx, login)
@@ -270,6 +288,20 @@ func (c *Connector) mintUser(ctx context.Context, login string, repos []string) 
 		}
 	}
 	return connector.Credential{Secret: secrets.NewSecret([]byte(tok.access)), ExpiresAt: tok.expires, Data: userCred{Login: login}}, nil
+}
+
+// userOwner is the account a user-identity job's repositories must be in:
+// the configured owner with auth: user (no App key needed), else the
+// installation's account (which takes the App's JWT).
+func (c *Connector) userOwner(ctx context.Context) (string, error) {
+	if c.cfg.Auth == AuthUser {
+		return c.cfg.Owner, nil
+	}
+	jwt, err := c.jwt(ctx)
+	if err != nil {
+		return "", err
+	}
+	return c.installationOwner(ctx, jwt)
 }
 
 // userAccess returns a live access token for a linked account, refreshing
@@ -294,41 +326,63 @@ func (c *Connector) userAccess(ctx context.Context, login string) (userToken, er
 	if err := json.Unmarshal(sec.Reveal(), &stored); err != nil {
 		return userToken{}, fmt.Errorf("github: stored token for %s: %w", login, err)
 	}
-	if stored.RefreshToken == "" {
-		if stored.AccessToken == "" {
-			return userToken{}, fmt.Errorf("github: stored token for %s is empty; link it again", login)
+	now := c.now()
+	current := userToken{access: stored.AccessToken, expires: stored.AccessExpires}
+	live := stored.AccessToken != "" && (stored.AccessExpires.IsZero() || now.Before(stored.AccessExpires))
+	// A stored token with time to spare is used as is: without a client
+	// secret Valet may not be able to refresh it.
+	if live && (stored.AccessExpires.IsZero() || now.Add(refreshBefore).Before(stored.AccessExpires)) {
+		c.cache(login, current)
+		return current, nil
+	}
+	if stored.RefreshToken == "" || (!stored.RefreshExpires.IsZero() && now.After(stored.RefreshExpires)) {
+		if live {
+			c.cache(login, current)
+			return current, nil
 		}
-		t = userToken{access: stored.AccessToken}
-	} else {
-		if !stored.RefreshExpires.IsZero() && c.now().After(stored.RefreshExpires) {
-			return userToken{}, fmt.Errorf("github: %s's link has expired; link it again (valet account link github)", login)
+		return userToken{}, fmt.Errorf("github: %s's link has expired; link it again (valet account link github)", login)
+	}
+	t, err = c.refresh(ctx, login, stored.RefreshToken)
+	if err != nil {
+		if live { // the refresh failed, but the current token still works for now
+			c.cache(login, current)
+			return current, nil
 		}
+		return userToken{}, err
+	}
+	return t, nil
+}
+
+// refresh exchanges a refresh token and stores the rotated pair. Without
+// a configured client secret it tries without one; GitHub may refuse.
+func (c *Connector) refresh(ctx context.Context, login, refreshToken string) (userToken, error) {
+	form := url.Values{"client_id": {c.cfg.ClientID}, "grant_type": {"refresh_token"}, "refresh_token": {refreshToken}}
+	if c.cfg.ClientSecretSecret != "" {
 		client, err := c.clientSecret(ctx)
 		if err != nil {
 			return userToken{}, err
 		}
-		var resp tokenResponse
-		if err := c.oauthPost(ctx, "/login/oauth/access_token", url.Values{
-			"client_id": {c.cfg.ClientID}, "client_secret": {client},
-			"grant_type": {"refresh_token"}, "refresh_token": {stored.RefreshToken},
-		}, &resp); err != nil {
-			return userToken{}, err
-		}
-		if resp.Error != "" || resp.AccessToken == "" {
-			return userToken{}, fmt.Errorf("github: refreshing %s's token failed: %s; link it again (valet account link github)", login, orUnknown(resp.Error))
-		}
-		if err := c.saveTokens(ctx, login, resp); err != nil {
-			return userToken{}, err
-		}
-		c.mu.Lock()
-		t = c.users[login]
-		c.mu.Unlock()
-		return t, nil
+		form.Set("client_secret", client)
 	}
+	var resp tokenResponse
+	if err := c.oauthPost(ctx, "/login/oauth/access_token", form, &resp); err != nil {
+		return userToken{}, err
+	}
+	if resp.Error != "" || resp.AccessToken == "" {
+		return userToken{}, fmt.Errorf("github: refreshing %s's token failed: %s; link it again (valet account link github)", login, orUnknown(resp.Error))
+	}
+	if err := c.saveTokens(ctx, login, resp); err != nil {
+		return userToken{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.users[login], nil
+}
+
+func (c *Connector) cache(login string, t userToken) {
 	c.mu.Lock()
 	c.users[login] = t
 	c.mu.Unlock()
-	return t, nil
 }
 
 type tokenResponse struct {
@@ -347,9 +401,13 @@ func (c *Connector) saveTokens(ctx context.Context, login string, r tokenRespons
 		return err
 	}
 	now := c.now()
+	t := userToken{access: r.AccessToken}
+	if r.ExpiresIn > 0 {
+		t.expires = now.Add(time.Duration(r.ExpiresIn) * time.Second)
+	}
 	stored := linkedAccount{RefreshToken: r.RefreshToken}
-	if r.RefreshToken == "" {
-		stored.AccessToken = r.AccessToken
+	if r.RefreshToken == "" || c.cfg.ClientSecretSecret == "" {
+		stored.AccessToken, stored.AccessExpires = t.access, t.expires
 	}
 	if r.RefreshTokenExpiresIn > 0 {
 		stored.RefreshExpires = now.Add(time.Duration(r.RefreshTokenExpiresIn) * time.Second)
@@ -361,13 +419,7 @@ func (c *Connector) saveTokens(ctx context.Context, login string, r tokenRespons
 	if err := st.Put(ctx, userSecretPrefix+login, b); err != nil {
 		return fmt.Errorf("github: storing %s's token: %w", login, err)
 	}
-	t := userToken{access: r.AccessToken}
-	if r.ExpiresIn > 0 {
-		t.expires = now.Add(time.Duration(r.ExpiresIn) * time.Second)
-	}
-	c.mu.Lock()
-	c.users[login] = t
-	c.mu.Unlock()
+	c.cache(login, t)
 	return nil
 }
 
@@ -387,6 +439,9 @@ func (c *Connector) whoAmI(ctx context.Context, access string) (string, error) {
 
 // revokeGrant removes the App's authorization for the token's user.
 func (c *Connector) revokeGrant(ctx context.Context, access string) error {
+	if c.cfg.ClientSecretSecret == "" {
+		return errNoClientSecret
+	}
 	client, err := c.clientSecret(ctx)
 	if err != nil {
 		return err

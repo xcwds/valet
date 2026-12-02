@@ -52,6 +52,8 @@ The design below in one list, so issues and PRs can cite "RFC decision N".
    `installation` (the default) or `user:<login>`, a person who linked their account once with the
    App's device flow (`valet account link github`). A user token can't be narrowed per job, so
    policy is the only per-job narrowing for those roles; reviewer roles stay on the installation.
+   A member of an org's App runs `auth: user` with only its client ID, never its private key:
+   every role acts as that member, linked the same way.
    Where an App can't be created,
    a **fine-grained personal access token** can stand in (`auth: pat`): Valet's policy, audit and
    token handling are unchanged, but the token is the same for every job and can't be narrowed or
