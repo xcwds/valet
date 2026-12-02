@@ -22,6 +22,10 @@ const (
 	// AuthPAT uses one fine-grained personal access token for every job.
 	// It can't be narrowed or revoked per job (docs/github-app.md).
 	AuthPAT = "pat"
+	// AuthUser acts as one person via an org's App, linked with the
+	// device flow: it needs the App's client ID, never its private key
+	// (#61). Every role with permissions acts as Login.
+	AuthUser = "user"
 )
 
 // Identities a role can act as.
@@ -37,9 +41,11 @@ type Config struct {
 	// TokenSecret names the secret store entry holding a fine-grained
 	// personal access token (auth: pat). Never the token itself.
 	TokenSecret string `yaml:"token_secret"`
-	// Owner is the account whose repositories jobs may name (auth: pat;
-	// with an App it is the installation's account).
+	// Owner is the account whose repositories jobs may name (auth: pat and
+	// auth: user; with auth: app it is the installation's account).
 	Owner string `yaml:"owner"`
+	// Login is the person every role acts as (auth: user).
+	Login string `yaml:"login"`
 	// AppID is the GitHub App's ID (or client ID), the JWT issuer.
 	AppID string `yaml:"app_id"`
 	// InstallationID is the App's installation on the account whose repos
@@ -100,39 +106,56 @@ func (c *Config) validate() error {
 		if c.PrivateKeySecret == "" {
 			errs = append(errs, "private_key_secret is required (the secret store name of the App's key)")
 		}
-		if c.TokenSecret != "" || c.Owner != "" {
-			errs = append(errs, "token_secret and owner are for auth: pat")
+		if c.TokenSecret != "" || c.Owner != "" || c.Login != "" {
+			errs = append(errs, "token_secret, owner and login aren't for auth: app")
 		}
 	case AuthPAT:
 		if c.TokenSecret == "" {
 			errs = append(errs, "token_secret is required with auth: pat (the secret store name of the token)")
 		}
-		if !ownerName.MatchString(strings.ToLower(c.Owner)) {
-			errs = append(errs, "owner is required with auth: pat (the account whose repositories jobs may use)")
-		}
-		c.Owner = strings.ToLower(c.Owner)
 		if c.AppID != "" || c.InstallationID != 0 || c.PrivateKeySecret != "" {
 			errs = append(errs, "app_id, installation_id and private_key_secret are for auth: app")
 		}
+		if c.Login != "" || c.ClientID != "" || c.ClientSecretSecret != "" || len(c.Identities) > 0 {
+			errs = append(errs, "login, client_id, client_secret_secret and identities aren't for auth: pat")
+		}
+	case AuthUser:
+		if c.ClientID == "" {
+			errs = append(errs, "client_id is required with auth: user (the App's client ID)")
+		}
+		c.Login = strings.ToLower(c.Login)
+		if !ownerName.MatchString(c.Login) {
+			errs = append(errs, "login is required with auth: user (the GitHub login Valet acts as)")
+		}
+		if c.AppID != "" || c.InstallationID != 0 || c.PrivateKeySecret != "" || c.TokenSecret != "" {
+			errs = append(errs, "app_id, installation_id, private_key_secret and token_secret aren't for auth: user (it needs no App key)")
+		}
+		if len(c.Identities) > 0 {
+			errs = append(errs, "identities aren't for auth: user (every role acts as login)")
+		}
 	default:
-		errs = append(errs, fmt.Sprintf("auth %q: must be app or pat", c.Auth))
+		errs = append(errs, fmt.Sprintf("auth %q: must be app, pat or user", c.Auth))
 	}
-	needsUser := false
-	for role, id := range c.Identities {
-		switch {
-		case id == IdentityInstallation:
-		case strings.HasPrefix(id, userIdentityPrefix) && ownerName.MatchString(strings.ToLower(strings.TrimPrefix(id, userIdentityPrefix))):
-			c.Identities[role] = strings.ToLower(id)
-			needsUser = true
-		default:
-			errs = append(errs, fmt.Sprintf("identities.%s: %q must be installation or user:<login>", role, id))
+	if c.Auth == AuthPAT || c.Auth == AuthUser {
+		c.Owner = strings.ToLower(c.Owner)
+		if !ownerName.MatchString(c.Owner) {
+			errs = append(errs, fmt.Sprintf("owner is required with auth: %s (the account whose repositories jobs may use)", c.Auth))
 		}
 	}
-	if needsUser || c.ClientID != "" || c.ClientSecretSecret != "" {
-		if c.Auth != AuthApp {
-			errs = append(errs, "client_id, client_secret_secret and user identities need auth: app (user tokens come from the App)")
-		} else if c.ClientID == "" || c.ClientSecretSecret == "" {
-			errs = append(errs, "acting as a user needs both client_id and client_secret_secret")
+	if c.Auth == AuthApp {
+		needsUser := false
+		for role, id := range c.Identities {
+			switch {
+			case id == IdentityInstallation:
+			case strings.HasPrefix(id, userIdentityPrefix) && ownerName.MatchString(strings.ToLower(strings.TrimPrefix(id, userIdentityPrefix))):
+				c.Identities[role] = strings.ToLower(id)
+				needsUser = true
+			default:
+				errs = append(errs, fmt.Sprintf("identities.%s: %q must be installation or user:<login>", role, id))
+			}
+		}
+		if (needsUser || c.ClientID != "" || c.ClientSecretSecret != "") && (c.ClientID == "" || c.ClientSecretSecret == "") {
+			errs = append(errs, "acting as a user with auth: app needs both client_id and client_secret_secret (or use auth: user, which needs no App key)")
 		}
 	}
 	if c.APIURL == "" {

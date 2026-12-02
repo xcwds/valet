@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -174,4 +175,81 @@ func TestImplementerActsAsALinkedUser(t *testing.T) {
 		t.Error("the user's token or the client secret leaked into logs or audit")
 	}
 	v.VerifyAudit(t)
+}
+
+// auth: user is for a member of an org whose App someone else administers:
+// Valet holds only the App's client ID (and optionally its client secret),
+// never its private key, and every GitHub-enabled role acts as the member.
+func TestUserModeWithoutTheAppKey(t *testing.T) {
+	requireGit(t)
+	for _, withSecret := range []bool{false, true} {
+		t.Run(fmt.Sprintf("client secret %v", withSecret), func(t *testing.T) {
+			gh := NewFakeGitHub(t)
+			gh.EnableUser("octo-dev", map[string]string{"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"}, "xcwds/site")
+			v := StartUserMode(t, gh, "octo-dev", withSecret)
+			gh.HostRepo("xcwds/site")
+			if acct := v.LinkUser(t); acct != "octo-dev" {
+				t.Fatalf("linked %q", acct)
+			}
+
+			job := v.CreateJob(t, "implementer", "xcwds/site")
+			work := filepath.Join(t.TempDir(), "site")
+			if out, err := v.Git(t, job, filepath.Dir(work), "clone", "-q", "https://github.com/xcwds/site", work); err != nil {
+				t.Fatalf("clone: %v\n%s", err, out)
+			}
+			_, _ = v.Git(t, job, work, "commit", "-q", "--allow-empty", "-m", "fix")
+			branch := "agent/" + job.ID + "/fix"
+			if out, err := v.Git(t, job, work, "push", "-q", "origin", "HEAD:refs/heads/"+branch); err != nil {
+				t.Fatalf("push: %v\n%s", err, out)
+			}
+			if isErr, text := v.MCP(t, job).Call(t, "github_pr_create", map[string]any{
+				"repo": "xcwds/site", "head": branch, "base": "main", "title": "Fix",
+			}); isErr {
+				t.Fatalf("pr.create: %s", text)
+			}
+			if out, err := v.Git(t, job, work, "push", "origin", "HEAD:refs/heads/main"); err == nil || !strings.Contains(out, "implementer/push-elsewhere") {
+				t.Errorf("push to main: %v\n%s", err, out)
+			}
+			// The reviewer acts as the member too; policy still bounds it.
+			rev := v.CreateJob(t, "reviewer", "xcwds/site")
+			if isErr, text := v.MCP(t, rev).Call(t, "github_pr_comment", map[string]any{"repo": "xcwds/site", "number": 7, "body": "LGTM"}); isErr {
+				t.Fatalf("reviewer comment: %s", text)
+			}
+
+			userTok := gh.UserToken()
+			for _, c := range append(gh.Calls(), gh.GitCalls()...) {
+				if strings.HasPrefix(c.Path, "/app/") || c.Path == "/installation/token" {
+					t.Errorf("App endpoint used: %s %s", c.Method, c.Path)
+				}
+				if strings.HasPrefix(c.Path, "/login/") || c.Path == "/applications/"+clientID+"/grant" {
+					continue
+				}
+				if c.Token != userTok {
+					t.Errorf("%s %s used %q, not the member's token", c.Method, c.Path, c.Token)
+				}
+			}
+			if out := v.MustCLI(t, "", "secrets", "list"); strings.Contains(out, "github/app-key") {
+				t.Errorf("an App key was stored:\n%s", out)
+			}
+
+			// Unlink: revoked upstream with the secret; without it, forgotten
+			// with a warning to revoke by hand.
+			code, out, errOut := v.CLI(t, "", "account", "unlink", "github", "octo-dev")
+			if withSecret {
+				if code != 0 || len(gh.UserRevoked()) != 1 {
+					t.Errorf("unlink: %d %s %s, revoked %v", code, out, errOut, gh.UserRevoked())
+				}
+			} else if code == 0 || !strings.Contains(errOut, "GitHub settings") || len(gh.UserRevoked()) != 0 {
+				t.Errorf("unlink without a secret: %d %s %s", code, out, errOut)
+			}
+			if out := v.MustCLI(t, "", "account", "list"); strings.Contains(out, "octo-dev") {
+				t.Errorf("still linked:\n%s", out)
+			}
+			all := v.MustCLI(t, "", "audit", "tail", "-n", "1000")
+			if strings.Contains(v.Logs(), userTok) || strings.Contains(all, userTok) {
+				t.Error("the member's token leaked into logs or audit")
+			}
+			v.VerifyAudit(t)
+		})
+	}
 }

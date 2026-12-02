@@ -52,6 +52,10 @@ type options struct {
 	// implementerAs makes the implementer role act as this GitHub user
 	// (identities: {implementer: user:LOGIN}); link it before use.
 	implementerAs string
+	// userMode is auth: user as this login: no App key at all. With
+	// userSecret, the client secret is configured too.
+	userMode   string
+	userSecret bool
 }
 
 // StartPAT is Start with the GitHub connector in auth: pat mode, using pat
@@ -68,6 +72,13 @@ func StartAsUser(t *testing.T, gh *FakeGitHub, login string) *Valet {
 	return startWith(t, gh, options{implementerAs: login})
 }
 
+// StartUserMode is Start with auth: user: Valet acts as login through the
+// App's device flow and never holds the App's private key.
+func StartUserMode(t *testing.T, gh *FakeGitHub, login string, withSecret bool) *Valet {
+	t.Helper()
+	return startWith(t, gh, options{userMode: login, userSecret: withSecret})
+}
+
 func startWith(t *testing.T, gh *FakeGitHub, o options) *Valet {
 	t.Helper()
 	dir := t.TempDir()
@@ -81,6 +92,12 @@ func startWith(t *testing.T, gh *FakeGitHub, o options) *Valet {
 	auth := fmt.Sprintf("app_id: %q\n  installation_id: %d\n  private_key_secret: github/app-key", appID, installationID)
 	if o.pat != "" {
 		auth = "auth: pat\n  token_secret: github/pat\n  owner: " + accountLogin
+	}
+	if o.userMode != "" {
+		auth = fmt.Sprintf("auth: user\n  client_id: %s\n  owner: %s\n  login: %s", clientID, accountLogin, o.userMode)
+		if o.userSecret {
+			auth += "\n  client_secret_secret: github/client-secret"
+		}
 	}
 	if o.implementerAs != "" {
 		auth += fmt.Sprintf("\n  client_id: %s\n  client_secret_secret: github/client-secret\n  identities: {implementer: 'user:%s'}", clientID, o.implementerAs)
@@ -130,12 +147,14 @@ alerts:
 		time.Sleep(10 * time.Millisecond)
 	}
 	v.env = map[string]string{"VALET_DATA_DIR": v.DataDir, "VALET_ADMIN_URL": v.Admin}
-	if o.pat != "" {
+	switch {
+	case o.userMode != "": // no App key, ever
+	case o.pat != "":
 		v.MustCLI(t, o.pat, "secrets", "set", "github/pat")
-	} else {
+	default:
 		v.MustCLI(t, string(gh.PrivateKeyPEM()), "secrets", "set", "github/app-key")
 	}
-	if o.implementerAs != "" {
+	if o.implementerAs != "" || o.userSecret {
 		v.MustCLI(t, clientSecret, "secrets", "set", "github/client-secret")
 	}
 	return v
