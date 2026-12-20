@@ -14,12 +14,17 @@ the password through a credential helper. The token comes from `$VALET_TOKEN`, s
 `valet session login` writes ([docs/enrollment.md](enrollment.md)); the username is ignored.
 
 ```sh
-git config --global url."http://valet:14401/git/github/".insteadOf https://github.com/
+git config --global --replace-all url."http://valet:14401/git/github/".insteadOf https://github.com/
+git config --global --add url."http://valet:14401/git/github/".insteadOf git@github.com:
+git config --global --add url."http://valet:14401/git/github/".insteadOf ssh://git@github.com/
 git config --global credential."http://valet:14401".helper \
   '!f() { test "$1" = get && echo username=valet && echo "password=$VALET_TOKEN"; }; f'
 ```
 
-Then `git clone https://github.com/xcwds/site` works as usual. The token stays out of URLs, out of
+Then `git clone https://github.com/xcwds/site` works as usual. SSH-form remotes
+(`git@github.com:xcwds/site.git`, `ssh://git@github.com/…`) are rewritten too, so a checkout mounted
+from a host that uses SSH goes through Valet unchanged. The host keeps its own config and keys.
+Valet itself speaks only HTTPS, as GitHub's App and user tokens do. The token stays out of URLs, out of
 `.git/config` remotes and out of process arguments; git asks the helper when Valet challenges it.
 An agent can read its own token (RFC decision 17): it only reaches Valet, under the job's policy.
 

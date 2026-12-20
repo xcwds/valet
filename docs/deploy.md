@@ -68,7 +68,7 @@ minutes. At start, `valet-setup`:
 
 - exchanges the code for the job's session token (`~/.valet/token`) and deletes the code
   ([enrollment.md](enrollment.md));
-- rewrites `https://github.com/` to Ariadne and sets a credential helper that reads the token
+- rewrites `https://github.com/`, `git@github.com:` and `ssh://git@github.com/` to Ariadne, and sets a credential helper that reads the token
   ([git.md](git.md));
 - writes `~/.valet/env` with `HTTPS_PROXY=http://agent:<token>@valet:14402`, loaded by every bash
   ([egress.md](egress.md));

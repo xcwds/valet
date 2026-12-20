@@ -396,6 +396,8 @@ func (v *Valet) Git(t *testing.T, j Job, dir string, args ...string) (string, er
 	cmd := exec.Command("git", append([]string{
 		"-c", "user.name=agent", "-c", "user.email=agent@example.com",
 		"-c", "url." + v.Agent + "/git/github/.insteadOf=https://github.com/",
+		"-c", "url." + v.Agent + "/git/github/.insteadOf=git@github.com:",
+		"-c", "url." + v.Agent + "/git/github/.insteadOf=ssh://git@github.com/",
 		"-c", `credential.helper=!f() { test "$1" = get && echo username=valet && echo "password=$VALET_TOKEN"; }; f`,
 	}, args...)...)
 	cmd.Dir = dir

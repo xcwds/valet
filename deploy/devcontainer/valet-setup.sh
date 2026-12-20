@@ -12,9 +12,13 @@ if [ ! -s "$token_file" ]; then
 	valet session login --url "$VALET_URL" --token-file "$token_file"
 fi
 
-# Git: GitHub URLs go to Ariadne; the helper reads the token at use, never
-# storing it in the git config (docs/git.md).
-git config --global url."$VALET_URL/git/github/".insteadOf https://github.com/
+# Git: GitHub URLs go to Ariadne, HTTPS and SSH forms alike (a workspace
+# mounted from the host often keeps an SSH origin, which has no route out
+# of agentnet). The helper reads the token at use, never storing it in the
+# git config (docs/git.md).
+git config --global --replace-all url."$VALET_URL/git/github/".insteadOf https://github.com/
+git config --global --add url."$VALET_URL/git/github/".insteadOf git@github.com:
+git config --global --add url."$VALET_URL/git/github/".insteadOf ssh://git@github.com/
 git config --global credential."$VALET_URL".helper \
 	"!f() { test \"\$1\" = get && echo username=valet && echo \"password=\$(cat '$token_file')\"; }; f"
 
