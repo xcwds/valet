@@ -2,7 +2,7 @@ module github.com/xcwds/valet
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	cel.dev/cel-go v0.32.0
