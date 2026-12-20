@@ -49,6 +49,9 @@ bad() { echo "FAIL $*" >&2; fail=1; }
 
 valet-setup >/dev/null && ok "enrolled and configured" || { bad "valet-setup"; exit 1; }
 [ ! -e /run/valet-enroll/code ] && ok "the enrollment code was deleted" || bad "the code is still there"
+for u in https://github.com/xcwds/site git@github.com:xcwds/site.git ssh://git@github.com/xcwds/site.git; do
+	[[ $(git ls-remote --get-url "$u") == http://valet:14401/git/github/xcwds/site* ]] && ok "git sends $u to Valet" || bad "git sends $u to $(git ls-remote --get-url "$u")"
+done
 grep -rqs "vlt_sess_" ~/.gitconfig && bad "the session token is in the git config" || ok "no token in the git config"
 . ~/.valet/env
 
